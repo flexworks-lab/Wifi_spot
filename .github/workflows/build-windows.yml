@@ -15,22 +15,63 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+
       - name: Set up .NET
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
+
+      - name: Generate Windows icon
+        shell: pwsh
+        run: ./FlexHotspot/Assets/build-icon.ps1
+
+      - name: Set build version
+        shell: pwsh
+        run: |
+          if ("\${{ github.ref_type }}" -eq "tag") {
+            $version = "\${{ github.ref_name }}".TrimStart('v', 'V')
+          } else {
+            $version = "1.1.0"
+          }
+
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Expected a release tag like v1.2.3, got: $version"
+          }
+
+          $assemblyVersion = "$version.0"
+          "APP_VERSION=$version" >> $env:GITHUB_ENV
+          "ASSEMBLY_VERSION=$assemblyVersion" >> $env:GITHUB_ENV
+
       - name: Publish single-file Windows app
-        run: dotnet publish FlexHotspot/FlexHotspot.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
+        shell: pwsh
+        run: >
+          dotnet publish FlexHotspot/FlexHotspot.csproj
+          -c Release
+          -r win-x64
+          --self-contained true
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
+          "-p:Version=$env:APP_VERSION"
+          "-p:AssemblyVersion=$env:ASSEMBLY_VERSION"
+          "-p:FileVersion=$env:ASSEMBLY_VERSION"
+          "-p:InformationalVersion=$env:APP_VERSION"
+          -o publish
+
       - name: Package portable app
+        shell: pwsh
         run: Compress-Archive -Path publish/FlexHotspot.exe -DestinationPath FlexHotspot-win-x64.zip
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: FlexHotspot-win-x64
           path: FlexHotspot-win-x64.zip
+          if-no-files-found: error
+
       - name: Publish GitHub release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: FlexHotspot \${{ github.ref_name }}
           files: FlexHotspot-win-x64.zip
           generate_release_notes: true
