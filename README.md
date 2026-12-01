@@ -1,25 +1,37 @@
 # FlexHotspot
 
-FlexHotspot is a Windows desktop app for creating and managing a local Wi-Fi hotspot.
+FlexHotspot is a Windows desktop network helper for watching the connection your PC already uses. It also retains a legacy local Wi-Fi hotspot page.
 
-## App
+## Connection health
 
-- A dark WPF desktop interface for network name, password, hotspot state, and connected-client information.
-- A FlexHotspot icon embedded in the Windows executable and shown in the app window.
-- Automatic GitHub Releases checks when the app opens, plus a manual **Check for updates** button.
-- When a newer release is available, the app can download it, close, replace its executable, and restart.
+- Shows the current Wi-Fi network or wired adapter, Wi-Fi signal percentage, radio link rates, channel, and local IPv4 address.
+- Checks internet reachability and approximate latency.
+- Displays live download and upload traffic rates for the selected adapter.
+- Refreshes connection health automatically while the app is open.
+- Optional recovery asks Windows to reconnect to the last Wi-Fi profile FlexHotspot observed if that Wi-Fi connection drops.
+- Copies a connection diagnostics report to the clipboard.
 
-The updater needs an internet connection to check GitHub Releases and download an update. The hotspot itself does not need an internet connection.
+FlexHotspot does not amplify radio power, change your router, guarantee a strong signal, or make an internet connection faster than the router and service allow. It does not automatically jump between networks. Windows normally handles Wi-Fi roaming and reconnection; the optional helper only asks Windows to reconnect to the last observed saved profile. Keep the app open for monitoring and recovery.
+
+A strong Wi-Fi signal is not the same as a fast internet connection. Distance, walls, interference, router load, and your internet provider can still affect performance.
+
+## Local Wi-Fi hotspot
+
+The separate hotspot page uses the legacy Windows `netsh wlan hostednetwork` interface. Many modern Wi-Fi adapters do not support this older feature. If the app reports that Hosted Network is unsupported, use Windows **Settings → Network & Internet → Mobile hotspot** instead.
+
+The app does not enable Internet Connection Sharing for the legacy hosted-network feature. Local communication does not necessarily require internet, but client behavior depends on Windows and the Wi-Fi driver.
+
+## App and updates
+
+- Dark WPF desktop interface with an embedded Windows icon.
+- Checks GitHub Releases when it opens and has a manual update button.
+- When a newer release is available, it can download the ZIP, replace the executable, and restart.
+
+The updater needs internet access to check GitHub Releases and download an update.
 
 ## Download
 
-Download `FlexHotspot-win-x64.zip` from the [GitHub Releases page](https://github.com/flexworks-lab/Wifi_spot/releases), extract it to a folder you can write to, and run `FlexHotspot.exe`. Windows requests administrator permission because the app controls Windows networking.
-
-## Compatibility note
-
-FlexHotspot currently uses the Windows `netsh wlan hostednetwork` interface. Microsoft and Wi-Fi adapter vendors have deprecated or removed support for this legacy feature on many newer Windows 10/11 systems. The app checks the adapter's reported support before enabling **Start hotspot**. If unsupported, use **Open Windows hotspot settings** to access the Windows-managed Mobile Hotspot feature.
-
-The hosted-network feature creates a local Wi-Fi network; this app does not enable Internet Connection Sharing. Local communication does not require internet, but whether a device can join without an upstream connection depends on Windows, the Wi-Fi driver, and the adapter.
+Download `FlexHotspot-win-x64.zip` from the [GitHub Releases page](https://github.com/flexworks-lab/Wifi_spot/releases), extract it to a folder you can write to, and run `FlexHotspot.exe`. Windows requests administrator permission because the legacy hotspot controls the Windows network service.
 
 ## Build
 
@@ -29,11 +41,9 @@ Requires the .NET 8 SDK and Windows PowerShell.
 dotnet publish FlexHotspot/FlexHotspot.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
 ```
 
-The project generates the icon from `FlexHotspot/Assets/FlexHotspot.ico.b64` before building. The executable is written to `publish/FlexHotspot.exe`.
+The project generates the Windows icon from `FlexHotspot/Assets/FlexHotspot.ico.b64` before building.
 
-## Releases and updates
-
-Push a version tag such as `v1.1.0` to trigger the Windows release workflow. The workflow builds a version-matched executable, packages it as `FlexHotspot-win-x64.zip`, and publishes the GitHub Release. The in-app updater uses that latest stable release.
+Push a version tag such as `v1.2.0` to trigger a versioned GitHub Release. Pushes to `main` also create an Actions build artifact.
 
 ## License
 
