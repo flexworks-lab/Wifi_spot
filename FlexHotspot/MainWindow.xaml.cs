@@ -1,4 +1,8 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Http;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Media;
@@ -8,21 +12,36 @@ namespace FlexHotspot;
 
 public partial class MainWindow : Window
 {
-    private readonly DispatcherTimer _refreshTimer = new() { Interval = TimeSpan.FromSeconds(4) };
+    private static readonly HttpClient InternetClient = new() { Timeout = TimeSpan.FromSeconds(3) };
+    private readonly DispatcherTimer _refreshTimer = new() { Interval = TimeSpan.FromSeconds(5) };
+
     private bool _supported;
     private bool _checkingUpdates;
     private bool _installingUpdate;
+    private bool _connectionRefreshRunning;
     private AppRelease? _availableUpdate;
+
+    private string? _lastWifiProfile;
+    private string? _lastWifiInterface;
+    private string? _lastAdapterId;
+    private long _lastReceivedBytes;
+    private long _lastSentBytes;
+    private DateTime _lastRateSample = DateTime.MinValue;
+    private DateTime _lastInternetProbe = DateTime.MinValue;
+    private DateTime _lastReconnectAttempt = DateTime.MinValue;
+    private bool _internetReachable;
+    private long? _lastLatencyMs;
 
     public MainWindow()
     {
         InitializeComponent();
 
-        _refreshTimer.Tick += (_, _) => RefreshStatus();
+        _refreshTimer.Tick += async (_, _) => await RefreshConnectionStatusAsync(forceInternetProbe: false);
         Loaded += async (_, _) =>
         {
             CheckSupport();
             RefreshStatus();
+            await RefreshConnectionStatusAsync(forceInternetProbe: true);
             _refreshTimer.Start();
             await CheckForUpdatesAsync();
         };
@@ -66,6 +85,16 @@ public partial class MainWindow : Window
         }
     }
 
+    private static string ReadNetshField(string output, string field)
+    {
+        var match = Regex.Match(
+            output,
+            @"^\s*" + Regex.Escape(field) + @"\s*:\s*(.*?)\s*$",
+            RegexOptions.Multiline | RegexOptions.IgnoreCase);
+
+        return match.Success ? match.Groups[1].Value.Trim() : string.Empty;
+    }
+
     private void CheckSupport()
     {
         var result = RunNetsh("wlan show drivers");
@@ -73,14 +102,321 @@ public partial class MainWindow : Window
             Regex.IsMatch(result.Output, @"Hosted network supported\s*:\s*Yes", RegexOptions.IgnoreCase);
 
         AdapterState.Text = _supported
-            ? "This Wi-Fi adapter reports support for Windows hosted networks."
-            : "This Wi-Fi adapter does not report legacy hosted-network support. Try Windows' built-in Mobile Hotspot instead.";
+            ? "This adapter reports support for the older Windows Hosted Network feature."
+            : "This adapter does not report legacy Hosted Network support. Windows Mobile Hotspot may still work.";
 
-        if (!_supported)
+        StartButton.IsEnabled = _supported;
+    }
+
+    private static bool HasDefaultGateway(NetworkInterface adapter)
+    {
+        try
         {
-            StatusText.Text = "Compatibility mode";
+            return adapter.GetIPProperties().GatewayAddresses.Any(gateway =>
+                gateway.Address.AddressFamily == AddressFamily.InterNetwork &&
+                !IPAddress.IsLoopback(gateway.Address) &&
+                !gateway.Address.Equals(IPAddress.Any));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string GetIpv4Address(NetworkInterface? adapter)
+    {
+        if (adapter is null)
+            return "—";
+
+        try
+        {
+            return adapter.GetIPProperties().UnicastAddresses
+                .FirstOrDefault(address =>
+                    address.Address.AddressFamily == AddressFamily.InterNetwork &&
+                    !IPAddress.IsLoopback(address.Address) &&
+                    !address.Address.ToString().StartsWith("169.254.", StringComparison.Ordinal))
+                ?.Address.ToString() ?? "Not assigned";
+        }
+        catch
+        {
+            return "Unavailable";
+        }
+    }
+
+    private static string FormatLinkSpeed(long bitsPerSecond)
+    {
+        if (bitsPerSecond <= 0)
+            return "Unavailable";
+
+        double mbps = bitsPerSecond / 1_000_000d;
+        return mbps >= 1000
+            ? (mbps / 1000d).ToString("0.##") + " Gbps"
+            : mbps.ToString("0") + " Mbps";
+    }
+
+    private static string FormatTrafficRate(double megabitsPerSecond) =>
+        megabitsPerSecond < 0.01 ? "0.00 Mbps" : megabitsPerSecond.ToString("0.00") + " Mbps";
+
+    private async Task ProbeInternetAsync(bool force)
+    {
+        if (!force && DateTime.Now - _lastInternetProbe < TimeSpan.FromSeconds(12))
+            return;
+
+        _lastInternetProbe = DateTime.Now;
+        _internetReachable = false;
+        _lastLatencyMs = null;
+
+        try
+        {
+            using var ping = new Ping();
+            PingReply reply = await ping.SendPingAsync(IPAddress.Parse("1.1.1.1"), 1200);
+            if (reply.Status == IPStatus.Success)
+            {
+                _lastLatencyMs = reply.RoundtripTime;
+                _internetReachable = true;
+            }
+        }
+        catch
+        {
+            // Some networks block ICMP. The HTTPS check below is the other signal.
+        }
+
+        try
+        {
+            using var response = await InternetClient.GetAsync(
+                "https://www.msftconnecttest.com/connecttest.txt",
+                HttpCompletionOption.ResponseContentRead);
+            string responseText = (await response.Content.ReadAsStringAsync()).Trim();
+
+            if (response.IsSuccessStatusCode &&
+                responseText.Equals("Microsoft Connect Test", StringComparison.OrdinalIgnoreCase))
+            {
+                _internetReachable = true;
+            }
+        }
+        catch
+        {
+            // A failed probe can mean no internet, a captive portal, or a blocked test endpoint.
+        }
+    }
+
+    private async Task RefreshConnectionStatusAsync(bool forceInternetProbe)
+    {
+        if (_connectionRefreshRunning)
+            return;
+
+        _connectionRefreshRunning = true;
+        RefreshConnectionButton.IsEnabled = false;
+
+        try
+        {
+            var wlanResult = await Task.Run(() => RunNetsh("wlan show interfaces"));
+            string wlanOutput = wlanResult.Output;
+            string wifiInterfaceName = ReadNetshField(wlanOutput, "Name");
+            string wifiState = ReadNetshField(wlanOutput, "State");
+            string ssid = ReadNetshField(wlanOutput, "SSID");
+            string profile = ReadNetshField(wlanOutput, "Profile");
+            string signalText = ReadNetshField(wlanOutput, "Signal");
+            string receiveRate = ReadNetshField(wlanOutput, "Receive rate (Mbps)");
+            string transmitRate = ReadNetshField(wlanOutput, "Transmit rate (Mbps)");
+            string channel = ReadNetshField(wlanOutput, "Channel");
+
+            bool wifiConnected = wifiState.Equals("connected", StringComparison.OrdinalIgnoreCase);
+            int? signal = null;
+            var signalMatch = Regex.Match(signalText, @"(\d{1,3})");
+            if (signalMatch.Success && int.TryParse(signalMatch.Groups[1].Value, out int parsedSignal))
+                signal = Math.Clamp(parsedSignal, 0, 100);
+
+            NetworkInterface[] adapters = NetworkInterface.GetAllNetworkInterfaces();
+            NetworkInterface? wifiAdapter = wifiConnected && !string.IsNullOrWhiteSpace(wifiInterfaceName)
+                ? adapters.FirstOrDefault(adapter =>
+                    adapter.Name.Equals(wifiInterfaceName, StringComparison.OrdinalIgnoreCase) &&
+                    adapter.NetworkInterfaceType == NetworkInterfaceType.Wireless80211)
+                : null;
+
+            NetworkInterface? activeAdapter = wifiAdapter;
+            if (activeAdapter is null)
+            {
+                var candidates = adapters
+                    .Where(adapter =>
+                        adapter.OperationalStatus == OperationalStatus.Up &&
+                        (adapter.NetworkInterfaceType == NetworkInterfaceType.Ethernet ||
+                         adapter.NetworkInterfaceType == NetworkInterfaceType.Wireless80211))
+                    .ToArray();
+
+                activeAdapter = candidates.FirstOrDefault(HasDefaultGateway)
+                    ?? candidates.FirstOrDefault(adapter =>
+                        wifiConnected && adapter.NetworkInterfaceType == NetworkInterfaceType.Wireless80211)
+                    ?? candidates.FirstOrDefault(adapter => adapter.NetworkInterfaceType == NetworkInterfaceType.Ethernet);
+            }
+
+            if (wifiConnected)
+            {
+                _lastWifiProfile = string.IsNullOrWhiteSpace(profile) ? ssid : profile;
+                _lastWifiInterface = wifiInterfaceName;
+            }
+
+            if (!wifiConnected && AutoReconnectCheckBox.IsChecked == true)
+                await TryReconnectWifiAsync();
+
+            if (activeAdapter is not null)
+            {
+                try
+                {
+                    var statistics = activeAdapter.GetIPStatistics();
+                    DateTime now = DateTime.Now;
+
+                    if (_lastAdapterId == activeAdapter.Id && _lastRateSample != DateTime.MinValue)
+                    {
+                        double seconds = Math.Max(0.1, (now - _lastRateSample).TotalSeconds);
+                        double downloadMbps = Math.Max(0, statistics.BytesReceived - _lastReceivedBytes) * 8d / seconds / 1_000_000d;
+                        double uploadMbps = Math.Max(0, statistics.BytesSent - _lastSentBytes) * 8d / seconds / 1_000_000d;
+                        DownloadValue.Text = FormatTrafficRate(downloadMbps);
+                        UploadValue.Text = FormatTrafficRate(uploadMbps);
+                    }
+                    else
+                    {
+                        DownloadValue.Text = "Measuring…";
+                        UploadValue.Text = "Measuring…";
+                    }
+
+                    _lastReceivedBytes = statistics.BytesReceived;
+                    _lastSentBytes = statistics.BytesSent;
+                    _lastRateSample = now;
+                    _lastAdapterId = activeAdapter.Id;
+                }
+                catch
+                {
+                    DownloadValue.Text = "Unavailable";
+                    UploadValue.Text = "Unavailable";
+                }
+            }
+            else
+            {
+                DownloadValue.Text = "—";
+                UploadValue.Text = "—";
+                _lastAdapterId = null;
+                _lastRateSample = DateTime.MinValue;
+            }
+
+            if (activeAdapter is not null)
+                await ProbeInternetAsync(forceInternetProbe);
+            else
+            {
+                _internetReachable = false;
+                _lastLatencyMs = null;
+            }
+
+            bool hasConnection = activeAdapter is not null;
+            bool isWifi = wifiConnected && activeAdapter?.NetworkInterfaceType == NetworkInterfaceType.Wireless80211;
+
+            ConnectionName.Text = isWifi
+                ? ssid
+                : activeAdapter?.NetworkInterfaceType == NetworkInterfaceType.Ethernet
+                    ? "Ethernet connection"
+                    : hasConnection ? activeAdapter!.Name : "No active connection";
+
+            ConnectionSummary.Text = !hasConnection
+                ? "Windows does not currently report an active Wi-Fi or Ethernet connection."
+                : _internetReachable
+                    ? (isWifi ? "Wi-Fi connected" : "Wired network connected") + " • Internet reachable"
+                    : (isWifi ? "Wi-Fi connected" : "Network connected") + " • Internet test did not succeed";
+
+            SignalValue.Text = isWifi
+                ? signal.HasValue ? signal.Value + "%" : "Unavailable"
+                : activeAdapter?.NetworkInterfaceType == NetworkInterfaceType.Ethernet ? "Wired" : "—";
+            SignalBar.Value = isWifi && signal.HasValue ? signal.Value : 0;
+            LatencyValue.Text = _lastLatencyMs.HasValue ? _lastLatencyMs.Value + " ms" : "—";
+            AdapterValue.Text = activeAdapter is null
+                ? "No adapter"
+                : activeAdapter.Name + Environment.NewLine + activeAdapter.Description;
+
+            LinkValue.Text = isWifi && (!string.IsNullOrWhiteSpace(receiveRate) || !string.IsNullOrWhiteSpace(transmitRate))
+                ? $"Receive {receiveRate} / Send {transmitRate} Mbps"
+                : activeAdapter is null ? "—" : FormatLinkSpeed(activeAdapter.Speed);
+
+            ChannelValue.Text = isWifi
+                ? string.IsNullOrWhiteSpace(channel) ? "Unavailable" : channel
+                : activeAdapter?.NetworkInterfaceType == NetworkInterfaceType.Ethernet ? "Ethernet" : "—";
+            Ipv4Value.Text = GetIpv4Address(activeAdapter);
+
+            string health;
+            Color healthColor;
+            if (!hasConnection)
+            {
+                health = "No connection";
+                healthColor = Color.FromRgb(225, 107, 101);
+            }
+            else if (!_internetReachable)
+            {
+                health = "Connected · internet not verified";
+                healthColor = Color.FromRgb(220, 170, 75);
+            }
+            else if (isWifi && signal.HasValue && signal.Value < 35)
+            {
+                health = "Weak Wi-Fi signal";
+                healthColor = Color.FromRgb(225, 107, 101);
+            }
+            else if (_lastLatencyMs.HasValue && _lastLatencyMs.Value > 180)
+            {
+                health = "High latency";
+                healthColor = Color.FromRgb(220, 170, 75);
+            }
+            else if ((isWifi && signal.HasValue && signal.Value < 70) ||
+                     (_lastLatencyMs.HasValue && _lastLatencyMs.Value > 100))
+            {
+                health = "Connected · could be steadier";
+                healthColor = Color.FromRgb(220, 170, 75);
+            }
+            else
+            {
+                health = "Connection healthy";
+                healthColor = Color.FromRgb(85, 201, 138);
+            }
+
+            HealthStatus.Text = health;
+            StatusText.Text = health;
+            var brush = new SolidColorBrush(healthColor);
+            StatusDot.Fill = brush;
+            HealthStatus.Foreground = brush;
+            LastCheckedText.Text = "Updated " + DateTime.Now.ToString("h:mm:ss tt");
+            RecoveryStatusText.Text = AutoReconnectCheckBox.IsChecked == true
+                ? _lastReconnectAttempt == DateTime.MinValue
+                    ? "Automatic recovery is enabled while this app is running."
+                    : "Last reconnect attempt: " + _lastReconnectAttempt.ToString("h:mm:ss tt")
+                : "Automatic reconnect is turned off.";
+        }
+        catch (Exception ex)
+        {
+            HealthStatus.Text = "Could not read connection";
+            HealthStatus.Foreground = new SolidColorBrush(Color.FromRgb(220, 170, 75));
+            ConnectionSummary.Text = ex.Message;
+            StatusText.Text = "Connection check failed";
             StatusDot.Fill = new SolidColorBrush(Color.FromRgb(220, 170, 75));
         }
+        finally
+        {
+            _connectionRefreshRunning = false;
+            RefreshConnectionButton.IsEnabled = true;
+        }
+    }
+
+    private async Task TryReconnectWifiAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_lastWifiProfile) ||
+            string.IsNullOrWhiteSpace(_lastWifiInterface) ||
+            _lastWifiProfile.Contains('"') ||
+            _lastWifiInterface.Contains('"') ||
+            DateTime.Now - _lastReconnectAttempt < TimeSpan.FromSeconds(45))
+        {
+            return;
+        }
+
+        _lastReconnectAttempt = DateTime.Now;
+        RecoveryStatusText.Text = "Wi-Fi is disconnected. Asking Windows to reconnect to " + _lastWifiProfile + "…";
+
+        string arguments = $"wlan connect name=\"{_lastWifiProfile}\" interface=\"{_lastWifiInterface}\"";
+        await Task.Run(() => RunNetsh(arguments));
     }
 
     private void RefreshStatus()
@@ -93,11 +429,6 @@ public partial class MainWindow : Window
         StartButton.IsEnabled = !started && _supported;
         StopButton.IsEnabled = started;
 
-        StatusText.Text = started ? "Hotspot active" : (_supported ? "Ready" : "Driver support unavailable");
-        StatusDot.Fill = started
-            ? new SolidColorBrush(Color.FromRgb(85, 201, 138))
-            : new SolidColorBrush(Color.FromRgb(122, 133, 141));
-
         var clients = output.Split('\n')
             .Select(line => line.Trim())
             .Where(line => Regex.IsMatch(line, @"^(?:[0-9A-F]{2}[:-]){5}[0-9A-F]{2}\s+", RegexOptions.IgnoreCase))
@@ -106,7 +437,7 @@ public partial class MainWindow : Window
         DeviceCount.Text = clients.Length.ToString();
         ClientsBox.Text = clients.Length > 0
             ? string.Join(Environment.NewLine, clients)
-            : "No connected clients detected.";
+            : "No connected client information reported.";
     }
 
     private async Task CheckForUpdatesAsync()
@@ -258,6 +589,44 @@ public partial class MainWindow : Window
             MessageBox.Show(result.Output, "FlexHotspot", MessageBoxButton.OK, MessageBoxImage.Warning);
 
         RefreshStatus();
+    }
+
+    private async void RefreshConnectionButton_Click(object sender, RoutedEventArgs e) =>
+        await RefreshConnectionStatusAsync(forceInternetProbe: true);
+
+    private async void DiagnosticsButton_Click(object sender, RoutedEventArgs e)
+    {
+        await RefreshConnectionStatusAsync(forceInternetProbe: true);
+        string report =
+            $"FlexHotspot connection diagnostics\r\n" +
+            $"Time: {DateTime.Now}\r\n" +
+            $"Status: {HealthStatus.Text}\r\n" +
+            $"Network: {ConnectionName.Text}\r\n" +
+            $"Details: {ConnectionSummary.Text}\r\n" +
+            $"Wi-Fi signal: {SignalValue.Text}\r\n" +
+            $"Latency: {LatencyValue.Text}\r\n" +
+            $"Download: {DownloadValue.Text}\r\n" +
+            $"Upload: {UploadValue.Text}\r\n" +
+            $"Adapter: {AdapterValue.Text}\r\n" +
+            $"Link speed: {LinkValue.Text}\r\n" +
+            $"Channel: {ChannelValue.Text}\r\n" +
+            $"IPv4: {Ipv4Value.Text}\r\n" +
+            $"Automatic reconnect: {AutoReconnectCheckBox.IsChecked == true}";
+        Clipboard.SetText(report);
+        MessageBox.Show("Connection diagnostics copied to your clipboard.", "FlexHotspot",
+            MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    private void NetworkSettingsButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("ms-settings:network-status") { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, "FlexHotspot");
+        }
     }
 
     private void RefreshButton_Click(object sender, RoutedEventArgs e) => RefreshStatus();
