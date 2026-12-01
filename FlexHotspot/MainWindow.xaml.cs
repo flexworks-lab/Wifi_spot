@@ -11,6 +11,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _refreshTimer = new() { Interval = TimeSpan.FromSeconds(4) };
     private bool _supported;
     private bool _checkingUpdates;
+    private bool _installingUpdate;
     private AppRelease? _availableUpdate;
 
     public MainWindow()
