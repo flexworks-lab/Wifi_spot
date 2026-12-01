@@ -17,7 +17,7 @@ public static class UpdateService
     private static HttpClient CreateClient()
     {
         var client = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("FlexHotspot-Updater/1.1");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("FlexHotspot-Updater/1.2");
         client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
         return client;
     }
