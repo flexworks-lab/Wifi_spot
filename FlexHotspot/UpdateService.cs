@@ -123,7 +123,9 @@ public static class UpdateService
         start.ArgumentList.Add("-File");
         start.ArgumentList.Add(scriptPath);
 
-        Process.Start(start)?.Dispose();
+        using var updater = Process.Start(start);
+        if (updater is null)
+            throw new InvalidOperationException("Windows could not start the update helper process.");
     }
 
     private static string BuildApplyScript(string targetExe, string stagedExe, string workFolder, int processId)
