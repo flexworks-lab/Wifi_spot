@@ -1,8 +1,8 @@
 <Window x:Class="FlexHotspot.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="FlexHotspot - Connection Health" Height="820" Width="1080"
-        MinHeight="700" MinWidth="920"
+        Title="FlexHotspot - Connection Health" Height="760" Width="1080"
+        MinHeight="650" MinWidth="920"
         WindowStartupLocation="CenterScreen" Background="{StaticResource Page}"
         Icon="Assets/FlexHotspot.ico">
   <Grid Margin="28">
