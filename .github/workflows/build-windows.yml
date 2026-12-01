@@ -33,7 +33,7 @@ jobs:
           if ("${{ github.ref_type }}" -eq "tag") {
             $version = "${{ github.ref_name }}".TrimStart('v', 'V')
           } else {
-            $version = "1.1.0"
+            $version = "1.2.0"
           }
 
           if ($version -notmatch '^\d+\.\d+\.\d+$') {
