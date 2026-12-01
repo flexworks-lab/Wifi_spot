@@ -15,8 +15,12 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
 
+  <ItemGroup>
+    <Resource Include="Assets\FlexHotspot.ico" />
+  </ItemGroup>
+
   <!-- The icon is stored as Base64 text so it can be tracked safely in Git.
-       Generate the real .ico before the Windows compiler embeds it. -->
+       Generate the real .ico before WPF resources and the Windows compiler run. -->
   <Target Name="GenerateFlexHotspotIcon" BeforeTargets="PrepareForBuild">
     <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\Assets\build-icon.ps1&quot;" />
   </Target>
